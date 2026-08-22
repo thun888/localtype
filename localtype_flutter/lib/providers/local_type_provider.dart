@@ -5,7 +5,10 @@ import 'dart:math';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../services/update_service.dart';
 import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -179,6 +182,11 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   // --- V1.2 聊天流 ---
   final List<MessageModel> _messages = [];
 
+  // --- 更新检查 ---
+  String? _currentVersion;
+  UpdateInfo? _updateInfo;
+  bool _isCheckingUpdate = false;
+
   /// 配对对话框回调
   Function(String)? onPairingRequired;
 
@@ -223,6 +231,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   String get pageTransitionType => _pageTransitionType;
   String get bubbleColorType => _bubbleColorType;
   List<MessageModel> get messages => List.unmodifiable(_messages);
+  String get currentVersion => _currentVersion ?? '...';
+  UpdateInfo? get updateInfo => _updateInfo;
+  bool get isCheckingUpdate => _isCheckingUpdate;
 
   /// 批量删除消息
   void deleteMessages(List<String> ids) {
@@ -333,8 +344,15 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     // Load Remote Hosts
     await _loadRemoteHosts();
 
+    // Load current version
+    final packageInfo = await PackageInfo.fromPlatform();
+    _currentVersion = packageInfo.version;
+
     _isInitialized = true;
     notifyListeners();
+
+    // Silent auto-check for updates
+    checkForUpdate(silent: true);
   }
 
   // ==================== 已配对设备逻辑 ====================
@@ -363,9 +381,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> toggleFavorite(
       String ip, String name, String? os, String? serverId) async {
-    final isSaved = _pairedDevices.any((d) => d.ip == ip);
+    // 优先使用 serverId 识别设备，避免 IP 变化导致重复条目
+    final isSaved = serverId != null
+        ? _pairedDevices.any((d) => d.serverId == serverId)
+        : _pairedDevices.any((d) => d.ip == ip);
     if (isSaved) {
-      await removePairedDevice(ip);
+      await removePairedDevice(ip, serverId: serverId);
       addLog('已从收藏库移除: $name');
     } else {
       await _savePairedDevice(ip, name, os, serverId);
@@ -375,7 +396,10 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _savePairedDevice(
       String ip, String name, String? os, String? serverId) async {
-    final index = _pairedDevices.indexWhere((d) => d.ip == ip);
+    // 优先使用 serverId 匹配已有设备，IP 变化时自动更新而非新增
+    final index = serverId != null
+        ? _pairedDevices.indexWhere((d) => d.serverId == serverId)
+        : _pairedDevices.indexWhere((d) => d.ip == ip);
     if (index != -1) {
       final existing = _pairedDevices[index];
       _pairedDevices[index] = DiscoveredDevice(
@@ -437,8 +461,11 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> renamePairedDevice(String ip, String newName) async {
-    final index = _pairedDevices.indexWhere((d) => d.ip == ip);
+  Future<void> renamePairedDevice(String ip, String newName, {String? serverId}) async {
+    // 优先使用 serverId 匹配设备
+    final index = serverId != null
+        ? _pairedDevices.indexWhere((d) => d.serverId == serverId)
+        : _pairedDevices.indexWhere((d) => d.ip == ip);
     if (index != -1) {
       final d = _pairedDevices[index];
       _pairedDevices[index] = DiscoveredDevice(
@@ -455,21 +482,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> removePairedDevice(String ip) async {
+  Future<void> removePairedDevice(String ip, {String? serverId}) async {
     // 配对状态（Token）独立于收藏列表
-
-    _pairedDevices.removeWhere((d) => d.ip == ip);
-    final prefs = await SharedPreferences.getInstance();
-    final jsonList = _pairedDevices
-        .map((d) => jsonEncode({
-              'ip': d.ip,
-              'name': d.name,
-              'os': d.os,
-              'discoveredAt': d.discoveredAt.toIso8601String(),
-            }))
-        .toList();
-    await prefs.setStringList('paired_devices', jsonList);
-    notifyListeners();
+    // 优先使用 serverId 匹配，兼容旧版无 ID 场景
+    _pairedDevices.removeWhere((d) =>
+        serverId != null ? d.serverId == serverId : d.ip == ip);
+    await _persistPairedDevices();
   }
 
   // ==================== 远端主机逻辑 ====================
@@ -741,7 +759,10 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
             final osName = parts.length > 2 ? parts[2] : 'desktop';
             final serverId = parts.length > 3 ? parts[3] : null;
 
-            if (!_discoveredDevices.any((dev) => dev.ip == ip)) {
+            // 使用 serverId 去重，避免同一设备因 IP 变化出现多个条目
+            final existingIdx = _discoveredDevices.indexWhere((dev) =>
+                dev.ip == ip || (serverId != null && dev.serverId == serverId));
+            if (existingIdx == -1) {
               _discoveredDevices.add(DiscoveredDevice(
                 ip: ip,
                 name: serverName,
@@ -751,17 +772,27 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
               ));
               addLog(
                   '发现设备: $serverName ($ip) [$osName] ID: ${serverId ?? "NONE"}');
-              notifyListeners();
+            } else {
+              // 更新已存在设备的最新 IP 和信息
+              _discoveredDevices[existingIdx] = DiscoveredDevice(
+                ip: ip,
+                name: serverName,
+                os: osName,
+                serverId: serverId,
+                discoveredAt: DateTime.now(),
+              );
+            }
+            notifyListeners();
 
-              // 如果发现的设备详情有更新，同步到已配对列表
-              final pairedIndex = _pairedDevices.indexWhere((d) => d.ip == ip);
-              if (pairedIndex != -1) {
-                final p = _pairedDevices[pairedIndex];
-                if (p.name != serverName ||
-                    p.os != osName ||
-                    p.serverId != serverId) {
-                  await _savePairedDevice(ip, serverName, osName, serverId);
-                }
+            // 同步到已配对列表：优先使用 serverId 匹配
+            final pairedIndex = serverId != null
+                ? _pairedDevices.indexWhere((d) => d.serverId == serverId)
+                : _pairedDevices.indexWhere((d) => d.ip == ip);
+            if (pairedIndex != -1) {
+              final p = _pairedDevices[pairedIndex];
+              if (p.ip != ip || p.name != serverName ||
+                  p.os != osName || p.serverId != serverId) {
+                await _savePairedDevice(ip, serverName, osName, serverId);
               }
             }
           }
@@ -1321,6 +1352,34 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     await prefs.setInt('total_chars', _totalChars);
     await prefs.setInt('today_chars_$_todayDateKey', _todayChars);
     notifyListeners();
+  }
+
+  // ==================== 更新检查 ====================
+
+  Future<void> checkForUpdate({bool silent = false}) async {
+    _isCheckingUpdate = true;
+    if (!silent) notifyListeners();
+
+    try {
+      final info = await UpdateService.checkForUpdate();
+      _updateInfo = info;
+    } catch (e) {
+      if (!silent) {
+        addLog('检查更新失败: $e');
+      }
+      _updateInfo = null;
+    }
+
+    _isCheckingUpdate = false;
+    notifyListeners();
+  }
+
+  Future<void> skipCurrentUpdate() async {
+    if (_updateInfo != null && _updateInfo!.available) {
+      await UpdateService.skipVersion(_updateInfo!.latestVersion);
+      _updateInfo = null;
+      notifyListeners();
+    }
   }
 
   void _addSystemMessage(String text) {
