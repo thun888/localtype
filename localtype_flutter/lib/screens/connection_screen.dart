@@ -974,7 +974,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                       : null;
                   valid = hostError == null && portError == null;
                 });
-                if (!valid) return;
+                if (!valid || port == null) return;
 
                 Navigator.pop(ctx);
                 await provider.saveRemoteHost(
