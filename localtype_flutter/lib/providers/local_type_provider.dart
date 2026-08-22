@@ -30,6 +30,52 @@ class DiscoveredDevice {
   });
 }
 
+/// 远端主机 —— 通过域名/公网地址 + 自定义端口直连的主机
+/// 连接时不依赖局域网发现，直接跳过可用性检查
+class RemoteHost {
+  final String id;
+  final String name;
+  final String host; // 域名或 IP
+  final int port;
+  final String? os;
+  final String? serverId;
+  final DateTime createdAt;
+
+  RemoteHost({
+    required this.id,
+    required this.name,
+    required this.host,
+    required this.port,
+    this.os,
+    this.serverId,
+    required this.createdAt,
+  });
+
+  /// 显示用地址：默认端口只显示 host，自定义端口显示 host:port
+  String get displayAddress => port == 8765 ? host : '$host:$port';
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'host': host,
+        'port': port,
+        'os': os,
+        'serverId': serverId,
+        'createdAt': createdAt.toIso8601String(),
+      };
+
+  factory RemoteHost.fromJson(Map<String, dynamic> json) => RemoteHost(
+        id: json['id'] as String,
+        name: json['name'] as String? ?? '远端主机',
+        host: json['host'] as String,
+        port: json['port'] as int? ?? 8765,
+        os: json['os'] as String?,
+        serverId: json['serverId'] as String?,
+        createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ??
+            DateTime.now(),
+      );
+}
+
 /// 自定义短语
 class QuickPhrase {
   final String id;
@@ -99,6 +145,8 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _reconnectTimer;
   int _reconnectAttempts = 0;
   String? _lastConnectedIp;
+  int _lastConnectedPort = 8765;
+  String? _lastConnectedRemoteHostId; // 非空表示当前连接的是远端主机
   String _injectionMethod = 'unicode';
 
   // --- V1.1 设备发现 ---
@@ -109,6 +157,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   // --- V1.1 已配对设备 ---
   List<DiscoveredDevice> _pairedDevices = [];
   bool _isInitialized = false;
+
+  // --- V1.3 远端主机（域名/外网直连） ---
+  List<RemoteHost> _remoteHosts = [];
 
   // --- V1.1 历史记录 ---
   List<String> _sendHistory = [];
@@ -142,7 +193,25 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? get remoteServerName => _remoteServerName;
   List<DiscoveredDevice> get discoveredDevices => _discoveredDevices;
   List<DiscoveredDevice> get pairedDevices => _pairedDevices;
+  List<RemoteHost> get remoteHosts => List.unmodifiable(_remoteHosts);
   bool get isScanning => _isScanning;
+  int get connectedPort => _lastConnectedPort;
+
+  /// 当前连接的展示地址：远端主机显示 host:port，局域网设备显示 IP
+  String? get connectedAddress {
+    final ip = _lastConnectedIp;
+    if (ip == null) return null;
+    if (_lastConnectedRemoteHostId != null) return '$ip:$_lastConnectedPort';
+    return ip;
+  }
+
+  /// 当前连接对应的 Token 后备索引（远端主机为 host:port，局域网为 null）
+  String? get _activeTokenFallbackKey {
+    final ip = _lastConnectedIp;
+    if (ip == null) return null;
+    if (_lastConnectedRemoteHostId != null) return '$ip:$_lastConnectedPort';
+    return null;
+  }
   List<String> get sendHistory => _sendHistory;
   List<QuickPhrase> get quickPhrases => _quickPhrases;
   int get totalChars => _totalChars;
@@ -188,7 +257,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           _status == ConnectionStatus.disconnected) {
         addLog('检测到断开，正在重连...');
         _reconnectAttempts = 0;
-        connect(_lastConnectedIp!);
+        connect(_lastConnectedIp!,
+            port: _lastConnectedPort,
+            remoteHostId: _lastConnectedRemoteHostId);
       }
     }
   }
@@ -258,6 +329,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
     // Load Paired Devices
     await _loadPairedDevices();
+
+    // Load Remote Hosts
+    await _loadRemoteHosts();
 
     _isInitialized = true;
     notifyListeners();
@@ -396,6 +470,135 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
         .toList();
     await prefs.setStringList('paired_devices', jsonList);
     notifyListeners();
+  }
+
+  // ==================== 远端主机逻辑 ====================
+
+  Future<void> _loadRemoteHosts() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonList = prefs.getStringList('remote_hosts');
+    if (jsonList != null) {
+      try {
+        _remoteHosts = jsonList
+            .map((str) =>
+                RemoteHost.fromJson(jsonDecode(str) as Map<String, dynamic>))
+            .toList();
+      } catch (e) {
+        addLog('加载远端主机出错: $e');
+      }
+    }
+  }
+
+  Future<void> _persistRemoteHosts() async {
+    final prefs = await SharedPreferences.getInstance();
+    final jsonList = _remoteHosts.map((h) => jsonEncode(h.toJson())).toList();
+    await prefs.setStringList('remote_hosts', jsonList);
+    notifyListeners();
+  }
+
+  /// 保存远端主机。
+  /// [id] 非空时更新对应条目；否则若 host:port 已存在则覆盖，否则新增。
+  Future<RemoteHost> saveRemoteHost({
+    String? id,
+    required String name,
+    required String host,
+    required int port,
+  }) async {
+    final trimmedName = name.trim();
+    final finalName = trimmedName.isEmpty ? host : trimmedName;
+    final now = DateTime.now();
+
+    RemoteHost build(RemoteHost old) => RemoteHost(
+          id: old.id,
+          name: finalName,
+          host: host,
+          port: port,
+          os: old.os,
+          serverId: old.serverId,
+          createdAt: old.createdAt,
+        );
+
+    if (id != null) {
+      final index = _remoteHosts.indexWhere((h) => h.id == id);
+      if (index != -1) {
+        _remoteHosts[index] = build(_remoteHosts[index]);
+        await _persistRemoteHosts();
+        return _remoteHosts[index];
+      }
+    }
+
+    final dupIndex =
+        _remoteHosts.indexWhere((h) => h.host == host && h.port == port);
+    if (dupIndex != -1) {
+      _remoteHosts[dupIndex] = build(_remoteHosts[dupIndex]);
+      await _persistRemoteHosts();
+      return _remoteHosts[dupIndex];
+    }
+
+    final created = RemoteHost(
+      id: now.millisecondsSinceEpoch.toString(),
+      name: finalName,
+      host: host,
+      port: port,
+      createdAt: now,
+    );
+    _remoteHosts.insert(0, created);
+    await _persistRemoteHosts();
+    return created;
+  }
+
+  Future<void> removeRemoteHost(String id) async {
+    RemoteHost? removed;
+    for (final h in _remoteHosts) {
+      if (h.id == id) {
+        removed = h;
+        break;
+      }
+    }
+    _remoteHosts.removeWhere((h) => h.id == id);
+    if (removed != null) {
+      // 清掉该主机的 Token，避免残留
+      final changed = _tokens.remove('${removed.host}:${removed.port}') !=
+              null ||
+          _tokens.remove(removed.host) != null;
+      if (changed) await _saveTokens();
+    }
+    await _persistRemoteHosts();
+    addLog('已移除远端主机: ${removed?.name ?? id}');
+  }
+
+  /// 连接远端主机：直连域名/公网地址，跳过局域网可用性检查
+  Future<void> connectRemoteHost(RemoteHost host) async {
+    await connect(host.host, port: host.port, remoteHostId: host.id);
+  }
+
+  /// 将服务端返回的信息同步到当前连接的远端主机记录（OS / serverId）
+  Future<void> _syncConnectedRemoteHost() async {
+    final id = _lastConnectedRemoteHostId;
+    if (id == null) return;
+    final index = _remoteHosts.indexWhere((h) => h.id == id);
+    if (index == -1) return;
+    final h = _remoteHosts[index];
+    if (h.os == _remoteServerOs && h.serverId == _remoteServerId) return;
+    _remoteHosts[index] = RemoteHost(
+      id: h.id,
+      name: h.name,
+      host: h.host,
+      port: h.port,
+      os: _remoteServerOs ?? h.os,
+      serverId: _remoteServerId ?? h.serverId,
+      createdAt: h.createdAt,
+    );
+    await _persistRemoteHosts();
+  }
+
+  /// 移除当前连接相关的所有 Token（认证失败 / 解除配对时调用）
+  void _removeCurrentTokens() {
+    if (_remoteServerId != null) _tokens.remove(_remoteServerId);
+    final fallbackKey = _activeTokenFallbackKey;
+    if (fallbackKey != null) _tokens.remove(fallbackKey);
+    if (_lastConnectedIp != null) _tokens.remove(_lastConnectedIp);
+    _saveTokens();
   }
 
   String _getTodayKey() {
@@ -586,9 +789,10 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   // ==================== 连接逻辑 ====================
 
-  Future<void> connect(String ip, {bool isRetry = false}) async {
-    if (ip.isEmpty) {
-      addLog('请输入 IP 地址');
+  Future<void> connect(String host,
+      {int port = 8765, String? remoteHostId, bool isRetry = false}) async {
+    if (host.isEmpty) {
+      addLog('请输入主机地址');
       return;
     }
 
@@ -598,7 +802,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     // 防止重复连接或正在连接中
-    if (_status == ConnectionStatus.connected && _lastConnectedIp == ip) {
+    if (_status == ConnectionStatus.connected &&
+        _lastConnectedIp == host &&
+        _lastConnectedPort == port) {
       return;
     }
     if (_status == ConnectionStatus.connecting && !isRetry) {
@@ -614,7 +820,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _status = ConnectionStatus.connecting;
     _authStatus = AuthStatus.unauthenticated;
     notifyListeners();
-    addLog('正在连接 wss://$ip:8765...');
+    final address = 'wss://$host:$port';
+    if (remoteHostId != null) {
+      addLog('直连远端主机 $address（跳过可用性检查）');
+    } else {
+      addLog('正在连接 $address...');
+    }
 
     try {
       // 懒加载并复用 HttpClient，避免频繁创建导致 fd 泄露
@@ -627,47 +838,67 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       _channel?.sink.close();
 
       final webSocket =
-          await WebSocket.connect('wss://$ip:8765', customClient: _client);
+          await WebSocket.connect(address, customClient: _client);
       _channel = IOWebSocketChannel(webSocket);
 
       _status = ConnectionStatus.connected;
 
-      String nameToSave = '桌面端 ($ip)';
+      String nameToSave = '桌面端 ($host)';
       String? serverId;
       String? os;
-      final discoveredMatch = _discoveredDevices.where((d) => d.ip == ip);
-      if (discoveredMatch.isNotEmpty) {
-        final d = discoveredMatch.first;
-        nameToSave = d.name;
-        serverId = d.serverId;
-        os = d.os;
+      if (remoteHostId != null) {
+        RemoteHost? rh;
+        for (final h in _remoteHosts) {
+          if (h.id == remoteHostId) {
+            rh = h;
+            break;
+          }
+        }
+        if (rh != null) {
+          nameToSave = rh.name;
+          serverId = rh.serverId;
+          os = rh.os;
+        }
       } else {
-        final pairedMatch = _pairedDevices.where((d) => d.ip == ip);
-        if (pairedMatch.isNotEmpty) {
-          final d = pairedMatch.first;
+        final discoveredMatch = _discoveredDevices.where((d) => d.ip == host);
+        if (discoveredMatch.isNotEmpty) {
+          final d = discoveredMatch.first;
           nameToSave = d.name;
           serverId = d.serverId;
           os = d.os;
+        } else {
+          final pairedMatch = _pairedDevices.where((d) => d.ip == host);
+          if (pairedMatch.isNotEmpty) {
+            final d = pairedMatch.first;
+            nameToSave = d.name;
+            serverId = d.serverId;
+            os = d.os;
+          }
         }
       }
       _remoteServerName = nameToSave;
       _remoteServerId = serverId;
       _remoteServerOs = os;
 
+      // 记录连接目标（含端口与远端主机标记），供 Token 索引与重连使用
+      _lastConnectedIp = host;
+      _lastConnectedPort = port;
+      _lastConnectedRemoteHostId = remoteHostId;
+      _reconnectAttempts = 0;
+
       // 如果有 Token 查找对应的
       String? matchedToken;
       if (serverId != null) {
         matchedToken = _tokens[serverId];
       }
-      // 兼容旧版或无 ID 场景，尝试使用 IP 作为临时 key
-      matchedToken ??= _tokens[ip];
+      // 远端主机使用 host:port 作为 Token 索引
+      matchedToken ??= _tokens[_activeTokenFallbackKey];
+      // 兼容旧版或无 ID 场景，尝试使用 host 作为临时 key
+      matchedToken ??= _tokens[host];
       // 兼容从旧版本升级的情况
       matchedToken ??= _tokens['legacy_key'];
 
       _addSystemMessage('已连接到 $_remoteServerName');
-
-      _lastConnectedIp = ip;
-      _reconnectAttempts = 0;
 
       addLog('已连接到 $_remoteServerName');
       notifyListeners();
@@ -734,15 +965,21 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           final serverOs = msg['os'];
           if (serverOs != null) _remoteServerOs = serverOs;
 
-          final id = _remoteServerId ?? _lastConnectedIp!;
+          final id = _remoteServerId ??
+              _activeTokenFallbackKey ??
+              _lastConnectedIp!;
           await _saveToken(id, token);
-          // 自动加入已配对设备列表以便管理
-          await _savePairedDevice(
-            _lastConnectedIp!,
-            _remoteServerName ?? '桌面端 ($_lastConnectedIp)',
-            _remoteServerOs, // 使用更新后的 OS
-            _remoteServerId,
-          );
+          // 自动加入列表以便管理：远端主机同步自身记录，局域网设备加入已配对列表
+          if (_lastConnectedRemoteHostId != null) {
+            await _syncConnectedRemoteHost();
+          } else {
+            await _savePairedDevice(
+              _lastConnectedIp!,
+              _remoteServerName ?? '桌面端 ($_lastConnectedIp)',
+              _remoteServerOs, // 使用更新后的 OS
+              _remoteServerId,
+            );
+          }
           _authStatus = AuthStatus.authenticated;
           addLog('配对成功！');
           notifyListeners();
@@ -753,7 +990,9 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
           _authStatus = AuthStatus.authenticated;
           // 确保认证成功的设备也在管理列表中
-          if (_lastConnectedIp != null) {
+          if (_lastConnectedRemoteHostId != null) {
+            await _syncConnectedRemoteHost();
+          } else if (_lastConnectedIp != null) {
             await _savePairedDevice(
               _lastConnectedIp!,
               _remoteServerName ?? '桌面端 ($_lastConnectedIp)',
@@ -766,24 +1005,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           break;
         case 'authfailed':
           addLog('认证失败，令牌已失效或设备已被移除');
-          if (_remoteServerId != null) {
-            _tokens.remove(_remoteServerId);
-          }
-          if (_lastConnectedIp != null) {
-            _tokens.remove(_lastConnectedIp);
-          }
-          _saveTokens();
+          _removeCurrentTokens();
           disconnect(); // 直接断开，不再自动发起配对请求
           break;
         case 'unpaired':
           _addSystemMessage('连接已撤销或已解除配对');
-          if (_remoteServerId != null) {
-            _tokens.remove(_remoteServerId);
-          }
-          if (_lastConnectedIp != null) {
-            _tokens.remove(_lastConnectedIp);
-          }
-          _saveTokens();
+          _removeCurrentTokens();
           disconnect();
           break;
         case 'ack':
@@ -859,6 +1086,8 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _status = ConnectionStatus.disconnected;
     _authStatus = AuthStatus.unauthenticated;
     _lastConnectedIp = null;
+    _lastConnectedPort = 8765;
+    _lastConnectedRemoteHostId = null;
     _remoteServerName = null;
     _reconnectAttempts = 0;
     notifyListeners();
@@ -894,6 +1123,8 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       _status = ConnectionStatus.disconnected;
       _remoteServerName = null;
       _lastConnectedIp = null;
+      _lastConnectedPort = 8765;
+      _lastConnectedRemoteHostId = null;
       _authStatus = AuthStatus.unauthenticated;
       notifyListeners();
       return;
@@ -907,7 +1138,10 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(const Duration(seconds: delaySeconds), () {
       _reconnectAttempts++;
-      connect(_lastConnectedIp!, isRetry: true);
+      connect(_lastConnectedIp!,
+          port: _lastConnectedPort,
+          remoteHostId: _lastConnectedRemoteHostId,
+          isRetry: true);
     });
   }
 
