@@ -150,6 +150,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? _lastConnectedIp;
   int _lastConnectedPort = 8765;
   String? _lastConnectedRemoteHostId; // 非空表示当前连接的是远端主机
+  bool _authDecisionPending = false; // 连接后等待服务器身份握手，再决定认证/配对
   String _injectionMethod = 'unicode';
 
   // --- V1.1 设备发现 ---
@@ -848,6 +849,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       _reconnectAttempts = 0;
     }
 
+    _authDecisionPending = false;
     _status = ConnectionStatus.connecting;
     _authStatus = AuthStatus.unauthenticated;
     notifyListeners();
@@ -938,6 +940,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
 
       if (matchedToken != null) {
         _sendAuth(matchedToken);
+      } else if (serverId == null) {
+        // 服务器身份未知（远端主机 / 手动输入 IP）：
+        // 先通过 Ping/Pong 握手获取 serverId，再用它精确匹配已保存的 Token，
+        // 避免同一台主机因接入方式不同（如局域网配对后再添加为远端主机）被要求重新配对
+        _authDecisionPending = true;
+        _sendPing();
       } else {
         _requestPairing();
       }
@@ -982,8 +990,39 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       final Map<String, dynamic> msg = jsonDecode(message);
       switch (msg['type']) {
         case 'pong':
+          final serverId = msg['id'];
+          if (serverId is String && serverId.isNotEmpty) {
+            if (_remoteServerId != serverId) {
+              _remoteServerId = serverId;
+              // 同步 serverId 到远端主机记录，后续连接可直接按 serverId 索引 Token
+              if (_lastConnectedRemoteHostId != null) {
+                unawaited(_syncConnectedRemoteHost());
+              }
+            }
+          }
+          // 连接后握手返回：用 serverId（及其他后备索引）查找 Token，
+          // 找到则直接认证，否则才发起配对
+          if (_authDecisionPending) {
+            _authDecisionPending = false;
+            String? token;
+            if (_remoteServerId != null) {
+              token = _tokens[_remoteServerId];
+            }
+            final fallbackKey = _activeTokenFallbackKey;
+            token ??= fallbackKey != null ? _tokens[fallbackKey] : null;
+            if (_lastConnectedIp != null) {
+              token ??= _tokens[_lastConnectedIp!];
+            }
+            token ??= _tokens['legacy_key'];
+            if (token != null) {
+              _sendAuth(token);
+            } else {
+              _requestPairing();
+            }
+          }
           break;
         case 'pairingcoderequired':
+          _authDecisionPending = false;
           addLog('需要配对验证码，请查看电脑端弹窗');
           _authStatus = AuthStatus.pairingRequired;
           notifyListeners();
@@ -994,12 +1033,26 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
         case 'pairingsuccess':
           final token = msg['token'];
           final serverOs = msg['os'];
+          final serverId = msg['id'];
           if (serverOs != null) _remoteServerOs = serverOs;
+          if (serverId is String && serverId.isNotEmpty) {
+            _remoteServerId = serverId;
+          }
 
-          final id = _remoteServerId ??
-              _activeTokenFallbackKey ??
-              _lastConnectedIp!;
-          await _saveToken(id, token);
+          // 新 Token 同时写入所有可用索引（serverId / host:port / host），
+          // 避免同一台主机因连接路径不同命中残留的旧 Token 而触发重新配对
+          final tokenKeys = <String>{};
+          if (_remoteServerId != null && _remoteServerId!.isNotEmpty) {
+            tokenKeys.add(_remoteServerId!);
+          }
+          final fallbackKey = _activeTokenFallbackKey;
+          if (fallbackKey != null) tokenKeys.add(fallbackKey);
+          if (_lastConnectedIp != null) tokenKeys.add(_lastConnectedIp!);
+          for (final key in tokenKeys) {
+            _tokens[key] = token;
+          }
+          await _saveTokens();
+
           // 自动加入列表以便管理：远端主机同步自身记录，局域网设备加入已配对列表
           if (_lastConnectedRemoteHostId != null) {
             await _syncConnectedRemoteHost();
@@ -1017,7 +1070,27 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           break;
         case 'authsuccess':
           final serverOs = msg['os'];
+          final serverId = msg['id'];
           if (serverOs != null) _remoteServerOs = serverOs;
+          if (serverId is String &&
+              serverId.isNotEmpty &&
+              _remoteServerId != serverId) {
+            _remoteServerId = serverId;
+            // 把本次认证使用的 Token 迁移到 serverId 索引，
+            // 兼容旧版本仅按 host:port / host 保存 Token 的情况
+            if (_tokens[serverId] == null) {
+              String? existing;
+              final fallbackKey = _activeTokenFallbackKey;
+              existing ??= fallbackKey != null ? _tokens[fallbackKey] : null;
+              if (_lastConnectedIp != null) {
+                existing ??= _tokens[_lastConnectedIp!];
+              }
+              if (existing != null) {
+                _tokens[serverId] = existing;
+                await _saveTokens();
+              }
+            }
+          }
 
           _authStatus = AuthStatus.authenticated;
           // 确保认证成功的设备也在管理列表中
@@ -1054,6 +1127,11 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           break;
         case 'error':
           addLog('服务端错误: ${msg['message']}');
+          // 验证码错误时重新弹出配对输入框，方便用户直接重试
+          if (_authStatus == AuthStatus.pairingRequired &&
+              _status == ConnectionStatus.connected) {
+            onPairingRequired?.call('验证码错误，请重新输入');
+          }
           break;
         default:
           addLog('收到: $message');
@@ -1072,6 +1150,12 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       'token': token,
       'os': Platform.operatingSystem
     }));
+  }
+
+  /// 发送 Ping（连接后用于身份握手：服务端 Pong 会携带 serverId）
+  void _sendPing() {
+    if (_channel == null) return;
+    _channel!.sink.add(jsonEncode({'type': 'ping'}));
   }
 
   void _requestPairing() {
@@ -1095,11 +1179,6 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
       'code': code,
       'os': Platform.operatingSystem
     }));
-  }
-
-  Future<void> _saveToken(String key, String token) async {
-    _tokens[key] = token;
-    await _saveTokens();
   }
 
   Future<void> _saveTokens() async {
@@ -1127,6 +1206,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   void _cleanupConnection() {
     _stopHeartbeat();
     _channel = null;
+    _authDecisionPending = false;
   }
 
   void _startHeartbeat() {

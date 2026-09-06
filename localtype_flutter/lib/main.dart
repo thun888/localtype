@@ -8,6 +8,7 @@ import 'screens/input_screen.dart';
 import 'screens/insights_screen.dart';
 import 'screens/settings_screen.dart';
 import 'theme/app_theme.dart';
+import 'utils/pairing_dialog.dart';
 import 'utils/update_dialog.dart';
 
 void main() {
@@ -92,6 +93,8 @@ class _MainScreenState extends State<MainScreen> {
   int _selectedIndex = 0;
   int _lastIndex = 0;
   bool _updateDialogShown = false;
+  bool _pairingDialogVisible = false;
+  LocalTypeProvider? _provider;
 
   static const List<Widget> _screens = <Widget>[
     ConnectionScreen(),
@@ -103,16 +106,33 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void initState() {
     super.initState();
+    _provider = context.read<LocalTypeProvider>();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final provider = context.read<LocalTypeProvider>();
       provider.addListener(_onProviderUpdate);
+      // 配对输入框统一由常驻的 MainScreen 触发。
+      // 此前由 ConnectionScreen 注册回调，切换到其他标签页后
+      // ConnectionScreen 被销毁，回调携带失效 context 调用，
+      // 导致收到 pairingcoderequired 时输入框无法弹出。
+      provider.onPairingRequired = _handlePairingRequired;
     });
   }
 
   @override
   void dispose() {
-    context.read<LocalTypeProvider>().removeListener(_onProviderUpdate);
+    _provider?.removeListener(_onProviderUpdate);
+    _provider?.onPairingRequired = null;
     super.dispose();
+  }
+
+  void _handlePairingRequired(String message) {
+    if (!mounted || _pairingDialogVisible) return;
+    final provider = _provider;
+    if (provider == null) return;
+    _pairingDialogVisible = true;
+    showPairingDialog(context, provider, message).whenComplete(() {
+      _pairingDialogVisible = false;
+    });
   }
 
   void _onProviderUpdate() {

@@ -25,10 +25,6 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       duration: const Duration(seconds: 1),
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final provider = Provider.of<LocalTypeProvider>(context, listen: false);
-      provider.onPairingRequired = (msg) {
-        _showPairingDialog(context);
-      };
       // 自动开始扫描
       _startScan();
     });
@@ -45,80 +41,6 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     if (!provider.isScanning) {
       provider.startDeviceDiscovery();
     }
-  }
-
-  void _showPairingDialog(BuildContext context) {
-    final TextEditingController codeController = TextEditingController();
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) {
-        final theme = Theme.of(ctx);
-        return AlertDialog(
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-          icon: Icon(Icons.lock_outline,
-              size: 40, color: theme.colorScheme.primary),
-          title: const Text('设备配对'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '请输入电脑端弹窗中显示的 6 位验证码',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 24),
-              TextField(
-                controller: codeController,
-                keyboardType: TextInputType.number,
-                textAlign: TextAlign.center,
-                maxLength: 6,
-                style: const TextStyle(
-                    fontSize: 28,
-                    letterSpacing: 12,
-                    fontWeight: FontWeight.bold),
-                decoration: InputDecoration(
-                  counterText: '',
-                  filled: true,
-                  fillColor: theme.colorScheme.surfaceContainerHighest,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: BorderSide.none,
-                  ),
-                  contentPadding:
-                      const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-                ),
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                Provider.of<LocalTypeProvider>(context, listen: false)
-                    .disconnect();
-              },
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final code = codeController.text.trim();
-                if (code.isNotEmpty) {
-                  Navigator.pop(ctx);
-                  Provider.of<LocalTypeProvider>(context, listen: false)
-                      .submitPairingCode(code);
-                }
-              },
-              child: const Text('确认'),
-            ),
-          ],
-        );
-      },
-    );
   }
 
   @override

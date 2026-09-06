@@ -590,7 +590,10 @@ async fn accept_connection<S>(
                         match serde_json::from_str::<ClientMessage>(&text) {
                             Ok(client_msg) => match client_msg {
                                 ClientMessage::Ping => {
-                                    let pong = serde_json::to_string(&ServerResponse::Pong).unwrap();
+                                    // Pong 携带服务器 ID，供移动端在连接后做身份握手，
+                                    // 从而用 serverId 精确匹配已保存的 Token
+                                    let server_id = state.config.lock().unwrap().server_id.clone();
+                                    let pong = serde_json::to_string(&ServerResponse::Pong { id: server_id }).unwrap();
                                     if let Err(e) = ws_write.send(Message::Text(pong)).await {
                                         error!("发送 Pong 失败: {}", e);
                                         break;
@@ -660,10 +663,15 @@ async fn accept_connection<S>(
                                         let _ = app_handle.emit("devices-changed", ());
                                         let _ = app_handle.emit("pairing-success", ());
 
+                                        let (server_id, server_name) = {
+                                            let config = state.config.lock().unwrap();
+                                            (config.server_id.clone(), config.device_name.clone())
+                                        };
                                         let response = serde_json::to_string(&ServerResponse::PairingSuccess { 
                                             token,
                                             os: std::env::consts::OS.to_string(),
-                                            name: state.config.lock().unwrap().device_name.clone()
+                                            name: server_name,
+                                            id: server_id,
                                         }).unwrap();
                                         let _ = ws_write.send(Message::Text(response)).await;
                                     } else {
@@ -702,9 +710,14 @@ async fn accept_connection<S>(
                                         let _ = app_handle.emit("connection-changed", ConnectionPayload { count: active_count });
                                         let _ = app_handle.emit("devices-changed", ());
 
+                                        let (server_id, server_name) = {
+                                            let config = state.config.lock().unwrap();
+                                            (config.server_id.clone(), config.device_name.clone())
+                                        };
                                         let response = serde_json::to_string(&ServerResponse::AuthSuccess {
                                             os: std::env::consts::OS.to_string(),
-                                            name: state.config.lock().unwrap().device_name.clone()
+                                            name: server_name,
+                                            id: server_id,
                                         }).unwrap();
                                         let _ = ws_write.send(Message::Text(response)).await;
                                     } else {
@@ -839,10 +852,10 @@ enum ClientMessage {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ServerResponse {
-    Pong,
+    Pong { id: String },
     PairingCodeRequired,
-    PairingSuccess { token: String, os: String, name: String },
-    AuthSuccess { os: String, name: String },
+    PairingSuccess { token: String, os: String, name: String, id: String },
+    AuthSuccess { os: String, name: String, id: String },
     AuthFailed,
     Unpaired,
     Ack { msg_id: String },
