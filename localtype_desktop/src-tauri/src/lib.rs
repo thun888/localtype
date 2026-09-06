@@ -31,7 +31,9 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
+mod frpc;
 mod server_state;
+use frpc::FrpManager;
 use server_state::ServerState;
 
 // 核心配置
@@ -332,6 +334,66 @@ fn skip_version(version: String, state: tauri::State<'_, ServerState>) -> bool {
     true
 }
 
+/// 获取 frpc 运行状态
+#[tauri::command]
+fn get_frp_status(frp: tauri::State<'_, Arc<FrpManager>>) -> serde_json::Value {
+    serde_json::json!({ "running": frp.is_running() })
+}
+
+/// 更新 frp 配置并立即应用
+#[tauri::command]
+fn update_frp_config(
+    enabled: bool,
+    executable: String,
+    args: String,
+    state: tauri::State<'_, ServerState>,
+    frp: tauri::State<'_, Arc<FrpManager>>,
+) -> Result<(), String> {
+    let executable = executable.trim().to_string();
+    let args = args.trim().to_string();
+    if enabled && executable.is_empty() {
+        return Err("请先填写 frpc 可执行文件路径".into());
+    }
+    {
+        let mut config = state.config.lock().unwrap();
+        config.frp_enabled = enabled;
+        config.frp_executable = executable.clone();
+        config.frp_args = args.clone();
+    }
+    state.save_config().map_err(|e| e.to_string())?;
+    if enabled {
+        frp.stop();
+        frp.spawn(&executable, &frpc::split_args(&args))
+            .map_err(|e| format!("frpc 启动失败: {}", e))?;
+    } else {
+        frp.stop();
+    }
+    Ok(())
+}
+
+fn start_frpc_if_enabled(state: &ServerState, frp: &FrpManager) {
+    let (enabled, executable, args) = {
+        let config = state.config.lock().unwrap();
+        (
+            config.frp_enabled,
+            config.frp_executable.clone(),
+            config.frp_args.clone(),
+        )
+    };
+    if !enabled {
+        return;
+    }
+    let executable = executable.trim().to_string();
+    if executable.is_empty() {
+        log::warn!("frp 已启用，但未配置可执行文件路径");
+        return;
+    }
+    match frp.spawn(&executable, &frpc::split_args(&args)) {
+        Ok(()) => log::info!("frpc 已启动: {} {}", executable, args),
+        Err(e) => log::error!("frpc 启动失败: {}", e),
+    }
+}
+
 // ====== 应用入口 ======
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -340,8 +402,10 @@ pub fn run() {
 
     let server_state = ServerState::new();
     let is_paused = Arc::new(AtomicBool::new(false));
+    let frp_manager = Arc::new(FrpManager::new());
+    let frp_for_exit = frp_manager.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -349,6 +413,7 @@ pub fn run() {
         ))
         .manage(server_state.clone())
         .manage(is_paused.clone())
+        .manage(frp_manager.clone())
         .invoke_handler(tauri::generate_handler![
             get_server_info,
             get_devices,
@@ -363,11 +428,14 @@ pub fn run() {
             check_for_updates,
             open_download_page,
             skip_version,
+            get_frp_status,
+            update_frp_config,
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let state = server_state.clone();
             let paused = is_paused.clone();
+            let frp_manager = frp_manager.clone();
 
             // --- 系统托盘 ---
             let quit_i = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -455,6 +523,9 @@ pub fn run() {
                         text: "就绪".to_string(),
                     });
 
+                    // WSS 端口就绪后再拉起 frpc，避免隧道先于本地端口建立
+                    start_frpc_if_enabled(&state, &frp_manager);
+
                     while let Ok((stream, addr)) = listener.accept().await {
                         let state = state.clone();
                         let app_handle = app_handle.clone();
@@ -482,8 +553,14 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("LocalType 启动失败");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            frp_for_exit.stop();
+        }
+    });
 }
 
 // ====== 网络服务 ======

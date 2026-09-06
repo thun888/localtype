@@ -29,6 +29,12 @@ pub struct AppConfig {
     pub discovery_interface: Option<String>,
     #[serde(default)]
     pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub frp_enabled: bool,
+    #[serde(default)]
+    pub frp_executable: String,
+    #[serde(default)]
+    pub frp_args: String,
 }
 
 impl Default for AppConfig {
@@ -40,6 +46,9 @@ impl Default for AppConfig {
             server_id: uuid::Uuid::new_v4().to_string(),
             discovery_interface: None,
             skipped_version: None,
+            frp_enabled: false,
+            frp_executable: String::new(),
+            frp_args: String::new(),
         }
     }
 }
