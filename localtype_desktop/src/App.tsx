@@ -5,7 +5,7 @@ import { HashRouter, Routes, Route, Link, useLocation } from "react-router-dom";
 import {
   Settings, Moon, Monitor,
   Wifi, Activity, Smartphone, Power, Trash2, Edit2, ScrollText, CheckCircle2,
-  Download, RefreshCw, Check, AlertCircle
+  Download, RefreshCw, Check, AlertCircle, Globe, FolderOpen
 } from "lucide-react";
 
 // ====== 类型定义 ======
@@ -300,6 +300,12 @@ function SettingsPage({ onRefresh, currentVersion, updateStatus, onCheckUpdate }
   const [discoveryInterface, setDiscoveryInterface] = useState("");
   const [saved, setSaved] = useState(false);
   const [interfaceSaved, setInterfaceSaved] = useState(false);
+  const [frpEnabled, setFrpEnabled] = useState(false);
+  const [frpExecutable, setFrpExecutable] = useState("");
+  const [frpArgs, setFrpArgs] = useState("");
+  const [frpRunning, setFrpRunning] = useState(false);
+  const [frpSaved, setFrpSaved] = useState(false);
+  const [frpError, setFrpError] = useState("");
   const { theme, setTheme } = useContext(ThemeContext);
 
   useEffect(() => {
@@ -307,7 +313,12 @@ function SettingsPage({ onRefresh, currentVersion, updateStatus, onCheckUpdate }
     invoke<any>("get_app_config").then(cfg => {
       setDeviceName(cfg.device_name || "");
       setDiscoveryInterface(cfg.discovery_interface || "");
+      setFrpEnabled(!!cfg.frp_enabled);
+      setFrpExecutable(cfg.frp_executable || "");
+      setFrpArgs(cfg.frp_args || "");
     });
+
+    invoke<any>("get_frp_status").then(s => setFrpRunning(!!s.running));
 
     invoke<any>("get_network_interfaces").then(data => {
       setNetworkInterfaces(data.interfaces || []);
@@ -352,6 +363,33 @@ function SettingsPage({ onRefresh, currentVersion, updateStatus, onCheckUpdate }
       setTimeout(() => setInterfaceSaved(false), 2000);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleFrpBrowse = async () => {
+    const dialog = await import("@tauri-apps/plugin-dialog");
+    const selected = await dialog.open();
+    if (typeof selected === "string") {
+      setFrpExecutable(selected);
+      setFrpError("");
+    }
+  };
+
+  const handleFrpSave = async () => {
+    try {
+      await invoke("update_frp_config", {
+        enabled: frpEnabled,
+        executable: frpExecutable,
+        args: frpArgs,
+      });
+      const s = await invoke<any>("get_frp_status");
+      setFrpRunning(!!s.running);
+      setFrpError("");
+      setFrpSaved(true);
+      setTimeout(() => setFrpSaved(false), 2000);
+    } catch (e) {
+      console.error(e);
+      setFrpError(typeof e === "string" ? e : "保存失败");
     }
   };
 
@@ -417,6 +455,60 @@ function SettingsPage({ onRefresh, currentVersion, updateStatus, onCheckUpdate }
           {networkInterfaces.length === 0 && (
             <p className="text-xs text-text-secondary mt-2">未检测到可用网卡，将继续使用自动地址。</p>
           )}
+        </div>
+
+        {/* 内网穿透 (frp) */}
+        <div className="p-6 space-y-4 hover:bg-white/5 transition">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="p-2 bg-accent-blue/10 rounded-xl text-accent-blue"> <Globe size={20} /> </div>
+              <div>
+                <p className="text-sm font-bold">内网穿透 (frp)</p>
+                <p className="text-xs text-text-secondary">
+                  启用后随服务自动拉起 frpc
+                  {frpRunning && <span className="text-accent-green ml-2 font-bold">运行中</span>}
+                </p>
+              </div>
+            </div>
+            <div
+              onClick={() => { setFrpEnabled(!frpEnabled); setFrpError(""); }}
+              className={`w-12 h-6 rounded-full relative transition-colors cursor-pointer shrink-0 ${frpEnabled ? 'bg-accent-green' : 'bg-text-muted/30'}`}
+            >
+              <div className={`absolute top-1 left-1 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${frpEnabled ? 'translate-x-6' : ''}`} />
+            </div>
+          </div>
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <input
+                value={frpExecutable}
+                onChange={(e) => { setFrpExecutable(e.target.value); setFrpError(""); }}
+                placeholder="frpc 可执行文件路径"
+                className="flex-1 bg-bg-deep/50 border border-border-subtle rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-accent-blue transition"
+              />
+              <button
+                onClick={handleFrpBrowse}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-bold border border-border-subtle text-text-secondary hover:text-text-primary hover:border-accent-blue transition cursor-pointer"
+              >
+                <FolderOpen size={15} />
+                浏览
+              </button>
+            </div>
+            <input
+              value={frpArgs}
+              onChange={(e) => { setFrpArgs(e.target.value); setFrpError(""); }}
+              placeholder="启动参数，如 -c C:\frp\client.toml"
+              className="w-full bg-bg-deep/50 border border-border-subtle rounded-xl px-4 py-2 text-sm focus:outline-none focus:border-accent-blue transition"
+            />
+            <div className="flex items-center justify-between">
+              {frpError && <p className="text-xs text-accent-destruct">{frpError}</p>}
+              <button
+                onClick={handleFrpSave}
+                className={`ml-auto px-6 py-2 rounded-xl text-sm font-bold transition-all cursor-pointer ${frpSaved ? 'bg-accent-green text-white' : 'bg-accent-blue text-white hover:shadow-lg hover:shadow-accent-blue/30'}`}
+              >
+                {frpSaved ? '已保存' : '保存并应用'}
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* 外观设置 */}
