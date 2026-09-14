@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/material.dart';
@@ -113,6 +114,7 @@ class MessageModel {
   final String text;
   final DateTime timestamp;
   final bool isSystem;
+  final Uint8List? imageBytes;
   MessageStatus status;
 
   MessageModel({
@@ -120,8 +122,25 @@ class MessageModel {
     required this.text,
     required this.timestamp,
     this.isSystem = false,
+    this.imageBytes,
     this.status = MessageStatus.sending,
   });
+
+  bool get isImage => imageBytes != null;
+}
+
+/// 二进制帧：magic(2) + version(1) + kind(1) + header 长度(4, 大端) + header(JSON) + payload
+const int _binaryKindImage = 1;
+
+Uint8List encodeBinaryFrame(int kind, Map<String, dynamic> header, Uint8List payload) {
+  final headerBytes = utf8.encode(jsonEncode(header));
+  final length = ByteData(4)..setUint32(0, headerBytes.length, Endian.big);
+  final frame = BytesBuilder();
+  frame.add([0x4C, 0x54, 1, kind]);
+  frame.add(length.buffer.asUint8List());
+  frame.add(headerBytes);
+  frame.add(payload);
+  return frame.toBytes();
 }
 
 /// LocalType 核心状态管理
@@ -152,6 +171,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? _lastConnectedRemoteHostId; // 非空表示当前连接的是远端主机
   bool _authDecisionPending = false; // 连接后等待服务器身份握手，再决定认证/配对
   String _injectionMethod = 'unicode';
+  List<String> _serverFeatures = const ['text'];
 
   // --- V1.1 设备发现 ---
   final List<DiscoveredDevice> _discoveredDevices = [];
@@ -197,6 +217,8 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
   List<String> get logs => _logs;
   bool get isDarkMode => _isDarkMode;
   String get injectionMethod => _injectionMethod;
+  /// 桌面端声明支持的能力，旧版本不含 features 字段
+  bool get supportsImage => _serverFeatures.contains('image');
   String? get connectedIp => _lastConnectedIp;
   String? get deviceName => _deviceName;
   String? get remoteServerName => _remoteServerName;
@@ -1038,6 +1060,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           if (serverId is String && serverId.isNotEmpty) {
             _remoteServerId = serverId;
           }
+          _applyServerFeatures(msg['features']);
 
           // 新 Token 同时写入所有可用索引（serverId / host:port / host），
           // 避免同一台主机因连接路径不同命中残留的旧 Token 而触发重新配对
@@ -1072,6 +1095,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
           final serverOs = msg['os'];
           final serverId = msg['id'];
           if (serverOs != null) _remoteServerOs = serverOs;
+          _applyServerFeatures(msg['features']);
           if (serverId is String &&
               serverId.isNotEmpty &&
               _remoteServerId != serverId) {
@@ -1152,6 +1176,13 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     }));
   }
 
+  void _applyServerFeatures(dynamic features) {
+    final list = features is List
+        ? features.whereType<String>().toList(growable: false)
+        : const <String>[];
+    _serverFeatures = list.isEmpty ? const ['text'] : list;
+  }
+
   /// 发送 Ping（连接后用于身份握手：服务端 Pong 会携带 serverId）
   void _sendPing() {
     if (_channel == null) return;
@@ -1200,6 +1231,7 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     _lastConnectedRemoteHostId = null;
     _remoteServerName = null;
     _reconnectAttempts = 0;
+    _serverFeatures = const ['text'];
     notifyListeners();
   }
 
@@ -1353,6 +1385,44 @@ class LocalTypeProvider extends ChangeNotifier with WidgetsBindingObserver {
     } catch (e) {
       messageObj.status = MessageStatus.error;
       addLog('发送失败: $e');
+      notifyListeners();
+    }
+  }
+
+  void sendImage(Uint8List bytes) {
+    if (_status != ConnectionStatus.connected ||
+        _authStatus != AuthStatus.authenticated) {
+      addLog('等待认证完成...');
+      return;
+    }
+    if (!supportsImage) {
+      addLog('当前桌面端不支持接收图片');
+      return;
+    }
+
+    final msgId = DateTime.now().millisecondsSinceEpoch.toString();
+    final messageObj = MessageModel(
+      id: msgId,
+      text: '[图片]',
+      timestamp: DateTime.now(),
+      imageBytes: bytes,
+      status: MessageStatus.sending,
+    );
+    _messages.insert(0, messageObj);
+    notifyListeners();
+
+    try {
+      _channel!.sink.add(encodeBinaryFrame(
+        _binaryKindImage,
+        {'msg_id': msgId},
+        bytes,
+      ));
+      messageObj.status = MessageStatus.sent;
+      addLog('已发送图片 (${bytes.length} 字节)');
+      notifyListeners();
+    } catch (e) {
+      messageObj.status = MessageStatus.error;
+      addLog('图片发送失败: $e');
       notifyListeners();
     }
   }

@@ -557,7 +557,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("LocalType 启动失败");
 
-    app.run(|_app_handle, event| {
+    app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
             frp_for_exit.stop();
         }
@@ -750,6 +750,7 @@ async fn accept_connection<S>(
                                             os: std::env::consts::OS.to_string(),
                                             name: server_name,
                                             id: server_id,
+                                            features: server_features(),
                                         }).unwrap();
                                         let _ = ws_write.send(Message::Text(response)).await;
                                     } else {
@@ -796,6 +797,7 @@ async fn accept_connection<S>(
                                             os: std::env::consts::OS.to_string(),
                                             name: server_name,
                                             id: server_id,
+                                            features: server_features(),
                                         }).unwrap();
                                         let _ = ws_write.send(Message::Text(response)).await;
                                     } else {
@@ -839,6 +841,33 @@ async fn accept_connection<S>(
                                 }
                             },
                             Err(e) => error!("JSON 解析错误: {}", e),
+                        }
+                    }
+                    Message::Binary(data) => {
+                        let (kind, header, payload) = match decode_binary_frame(&data) {
+                            Some(frame) => frame,
+                            None => {
+                                error!("二进制帧解析失败 ({} 字节)", data.len());
+                                continue;
+                            }
+                        };
+                        if kind != BINARY_KIND_IMAGE {
+                            error!("未知二进制帧类型: {}", kind);
+                            continue;
+                        }
+                        if authenticated_device_name.is_none() {
+                            let response = serde_json::to_string(&ServerResponse::Error {
+                                message: "尚未认证".into(),
+                            }).unwrap();
+                            let _ = ws_write.send(Message::Text(response)).await;
+                            continue;
+                        }
+                        if !is_paused.load(Ordering::Relaxed) {
+                            inject_image(payload.to_vec()).await;
+                        }
+                        if let Some(id) = header.get("msg_id").and_then(|v| v.as_str()) {
+                            let ack = serde_json::to_string(&ServerResponse::Ack { msg_id: id.to_string() }).unwrap();
+                            let _ = ws_write.send(Message::Text(ack)).await;
                         }
                     }
                     Message::Close(_) => break,
@@ -932,12 +961,35 @@ enum ClientMessage {
 enum ServerResponse {
     Pong { id: String },
     PairingCodeRequired,
-    PairingSuccess { token: String, os: String, name: String, id: String },
-    AuthSuccess { os: String, name: String, id: String },
+    PairingSuccess { token: String, os: String, name: String, id: String, features: Vec<String> },
+    AuthSuccess { os: String, name: String, id: String, features: Vec<String> },
     AuthFailed,
     Unpaired,
     Ack { msg_id: String },
     Error { message: String },
+}
+
+/// 二进制帧：magic(2) + version(1) + kind(1) + header 长度(4, 大端) + header(JSON) + payload
+const BINARY_MAGIC: [u8; 2] = *b"LT";
+const BINARY_VERSION: u8 = 1;
+const BINARY_KIND_IMAGE: u8 = 1;
+
+fn decode_binary_frame(data: &[u8]) -> Option<(u8, serde_json::Value, &[u8])> {
+    if data.len() < 8 || data[0..2] != BINARY_MAGIC || data[2] != BINARY_VERSION {
+        return None;
+    }
+    let header_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let header_end = 8usize.checked_add(header_len)?;
+    if data.len() < header_end {
+        return None;
+    }
+    let header = serde_json::from_slice(&data[8..header_end]).ok()?;
+    Some((data[3], header, &data[header_end..]))
+}
+
+/// 能力协商：旧版客户端没有该字段，会自行忽略
+fn server_features() -> Vec<String> {
+    vec!["text".to_string(), "image".to_string()]
 }
 
 // ====== 文本注入 ======
@@ -991,25 +1043,74 @@ async fn inject_via_clipboard(text: &str) {
 
         let _ = clipboard.set_text(text);
 
-        let mut enigo = Enigo::new(&Settings::default()).expect("Failed to initialize Enigo");
-        #[cfg(target_os = "macos")]
-        {
-            let _ = enigo.key(Key::Meta, Direction::Press);
-            let _ = enigo.key(Key::Unicode('v'), Direction::Click);
-            let _ = enigo.key(Key::Meta, Direction::Release);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = enigo.key(Key::Control, Direction::Press);
-            let _ = enigo.key(Key::Unicode('v'), Direction::Click);
-            let _ = enigo.key(Key::Control, Direction::Release);
-        }
+        press_paste();
 
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Some(orig) = original_content {
             let _ = clipboard.set_text(orig);
         }
     });
+}
+
+/// 图片无法用键盘事件注入，只能走剪贴板位图 + 粘贴
+async fn inject_image(bytes: Vec<u8>) {
+    info!("图片注入 ({} 字节)", bytes.len());
+    std::thread::spawn(move || {
+        let image = match image::load_from_memory(&bytes) {
+            Ok(image) => image,
+            Err(e) => {
+                error!("图片解码失败: {}", e);
+                return;
+            }
+        };
+        let rgba = image.to_rgba8();
+        let width = rgba.width();
+        let height = rgba.height();
+
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                error!("剪贴板打开失败: {}", e);
+                return;
+            }
+        };
+        let original = clipboard.get_image().ok();
+
+        if let Err(e) = clipboard.set_image(arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+        }) {
+            error!("写入剪贴板图片失败: {}", e);
+            return;
+        }
+
+        press_paste();
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(orig) = original {
+            let _ = clipboard.set_image(orig);
+        }
+    });
+}
+
+fn press_paste() {
+    let mut enigo = match Enigo::new(&Settings::default()) {
+        Ok(e) => e,
+        Err(e) => {
+            error!("Enigo 初始化失败: {:?}", e);
+            return;
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let modifier = Key::Meta;
+    #[cfg(not(target_os = "macos"))]
+    let modifier = Key::Control;
+
+    let _ = enigo.key(modifier, Direction::Press);
+    let _ = enigo.key(Key::Unicode('v'), Direction::Click);
+    let _ = enigo.key(modifier, Direction::Release);
 }
 
 // ====== TLS ======

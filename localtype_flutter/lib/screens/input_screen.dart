@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import '../providers/local_type_provider.dart';
 
@@ -34,6 +35,17 @@ class _InputScreenState extends State<InputScreen> {
   }
 
   bool get _isSelectionMode => _selectedIds.isNotEmpty;
+
+  Future<void> _pickImage(LocalTypeProvider provider) async {
+    final picked = await ImagePicker().pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 85,
+    );
+    if (picked == null) return;
+    provider.sendImage(await picked.readAsBytes());
+  }
 
   void _toggleSelection(String id) {
     setState(() {
@@ -86,7 +98,7 @@ class _InputScreenState extends State<InputScreen> {
         );
         break;
       case 'edit':
-        if (selectedMessages.length == 1) {
+        if (selectedMessages.length == 1 && !selectedMessages.first.isImage) {
           provider.textController.text = selectedMessages.first.text;
           _focusNode.requestFocus();
           _clearSelection();
@@ -98,7 +110,11 @@ class _InputScreenState extends State<InputScreen> {
         break;
       case 'resend':
         for (var m in selectedMessages) {
-          provider.sendDirectText(m.text);
+          if (m.isImage) {
+            provider.sendImage(m.imageBytes!);
+          } else {
+            provider.sendDirectText(m.text);
+          }
         }
         _clearSelection();
         break;
@@ -183,8 +199,16 @@ class _InputScreenState extends State<InputScreen> {
     );
   }
 
+  MessageModel? _singleSelectedMessage(LocalTypeProvider provider) {
+    if (_selectedIds.length != 1) return null;
+    final id = _selectedIds.first;
+    final index = provider.messages.indexWhere((m) => m.id == id);
+    return index == -1 ? null : provider.messages[index];
+  }
+
   PreferredSizeWidget _buildAppBar(
       BuildContext context, LocalTypeProvider provider, ThemeData theme) {
+    final singleSelected = _singleSelectedMessage(provider);
     return PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
       child: AnimatedSwitcher(
@@ -204,7 +228,7 @@ class _InputScreenState extends State<InputScreen> {
                         _handleBatchAction('copy', provider, theme),
                     tooltip: '复制',
                   ),
-                  if (_selectedIds.length == 1)
+                  if (singleSelected != null && !singleSelected.isImage)
                     IconButton(
                       icon: const Icon(Icons.edit_note_rounded, size: 24),
                       onPressed: () =>
@@ -425,7 +449,23 @@ class _InputScreenState extends State<InputScreen> {
                     ),
                   ),
 
-                  const SizedBox(width: 8),
+                  if (provider.supportsImage) ...[
+                    IconButton(
+                      onPressed: () {
+                        HapticFeedback.lightImpact();
+                        _pickImage(provider);
+                      },
+                      icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
+                      color: theme.colorScheme.onPrimary,
+                      style: IconButton.styleFrom(
+                        backgroundColor: Color.lerp(theme.colorScheme.primary,
+                            Colors.white, 0.15),
+                        minimumSize: const Size(40, 40),
+                        padding: EdgeInsets.zero,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
 
                   // 输入框
                   Expanded(
@@ -1037,14 +1077,28 @@ class _ChatBubbleState extends State<_ChatBubble> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text(
-                              message.text,
-                              style: TextStyle(
-                                color: contentColor,
-                                fontSize: 16,
-                                height: 1.45,
+                            if (message.isImage)
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(12),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                      maxWidth: 220, maxHeight: 280),
+                                  child: Image.memory(
+                                    message.imageBytes!,
+                                    fit: BoxFit.cover,
+                                    gaplessPlayback: true,
+                                  ),
+                                ),
+                              )
+                            else
+                              Text(
+                                message.text,
+                                style: TextStyle(
+                                  color: contentColor,
+                                  fontSize: 16,
+                                  height: 1.45,
+                                ),
                               ),
-                            ),
                             const SizedBox(height: 4),
                             Row(
                               mainAxisSize: MainAxisSize.min,
