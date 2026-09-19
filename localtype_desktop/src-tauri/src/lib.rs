@@ -6,7 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -14,7 +14,7 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -23,6 +23,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::MacosLauncher;
 use tokio::net::{TcpListener, UdpSocket};
+use socket2::{Domain, SockAddr, Socket, Type};
 use tokio_tungstenite::tungstenite::Message;
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
@@ -514,10 +515,24 @@ pub fn run() {
                         }
                     });
 
-                    // 启动 WSS 服务器
-                    let addr = format!("0.0.0.0:{}", WSS_PORT);
-                    let listener = TcpListener::bind(&addr).await.unwrap();
-                    info!("WSS 监听: {}", addr);
+                    // 启动 WSS 服务器（双栈：同时接受 IPv4 与 IPv6，
+                    // 使域名解析为纯 IPv6 地址的远端主机也能连接）
+                    let listener = match bind_wss_listener(WSS_PORT).await {
+                        Ok(listener) => listener,
+                        Err(e) => {
+                            error!("WSS 监听失败: {}", e);
+                            return;
+                        }
+                    };
+                    if let Ok(local_addr) = listener.local_addr() {
+                        info!(
+                            "WSS 监听: [{}] port {} (双栈)",
+                            local_addr.ip(),
+                            WSS_PORT
+                        );
+                    } else {
+                        info!("WSS 监听: port {}", WSS_PORT);
+                    }
 
                     // 通知前端服务器已就绪
                     let _ = app_handle.emit("status-changed", StatusPayload {
@@ -565,6 +580,41 @@ pub fn run() {
 }
 
 // ====== 网络服务 ======
+
+/// 绑定 WSS 监听器：优先使用双栈 `[::]:port`（同时接受 IPv4 与 IPv6），
+/// 使域名解析为纯 IPv6 地址的远端主机也能正常连接；
+/// 若系统不支持 IPv6，则回退到 `0.0.0.0:port`。
+async fn bind_wss_listener(port: u16) -> std::io::Result<TcpListener> {
+    let dual_stack = (|| -> std::io::Result<Socket> {
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        // Linux 上 net.ipv6.bindv6only 可能默认为 1，此时 [::] 只能接受 IPv6；
+        // 显式关闭以保证双栈（Windows/macOS 绑定 [::] 天然双栈）
+        socket.set_only_v6(false)?;
+        socket.bind(&SockAddr::from(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            port,
+            0,
+            0,
+        )))?;
+        socket.listen(128)?;
+        Ok(socket)
+    })();
+
+    match dual_stack {
+        Ok(socket) => {
+            let std_listener: std::net::TcpListener = socket.into();
+            std_listener.set_nonblocking(true)?;
+            TcpListener::from_std(std_listener)
+        }
+        Err(e) => {
+            warn!(
+                "绑定 IPv6 监听器失败（{}），回退到 0.0.0.0:{}",
+                e, port
+            );
+            TcpListener::bind(format!("0.0.0.0:{}", port)).await
+        }
+    }
+}
 
 async fn run_discovery_service(state: ServerState) -> std::io::Result<()> {
     let socket = UdpSocket::bind(format!("0.0.0.0:{}", UDP_PORT)).await?;
